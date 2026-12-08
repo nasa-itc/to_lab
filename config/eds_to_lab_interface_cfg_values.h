@@ -1,7 +1,7 @@
 /************************************************************************
- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+ * NASA Docket No. GSC-19,200-1, and identified as "cFS Draco"
  *
- * Copyright (c) 2020 United States Government as represented by the
+ * Copyright (c) 2023 United States Government as represented by the
  * Administrator of the National Aeronautics and Space Administration.
  * All Rights Reserved.
  *
@@ -18,12 +18,22 @@
 
 /**
  * @file
- *   Define TO Lab Performance IDs
+ *   TO_LAB Application Public Definitions
+ *
+ * This provides default values for configurable items that affect
+ * the interface(s) of this module.  This includes the CMD/TLM message
+ * interface, tables definitions, and any other data products that
+ * serve to exchange information with other entities.
+ *
+ * @note This file may be overridden/superceded by mission-provided definitions
+ * either by overriding this header or by generating definitions from a command/data
+ * dictionary tool.
  */
-#ifndef TO_LAB_PERFIDS_H
-#define TO_LAB_PERFIDS_H
+#ifndef EDS_TO_LAB_INTERFACE_CFG_H
+#define EDS_TO_LAB_INTERFACE_CFG_H
 
-#define TO_LAB_MAIN_TASK_PERF_ID   34
-#define TO_LAB_SOCKET_SEND_PERF_ID 35
+#include "to_lab_eds_designparameters.h"
+
+#define TO_LAB_MISSION_CFGVAL(x) EdsParam_TO_LAB_##x
 
 #endif

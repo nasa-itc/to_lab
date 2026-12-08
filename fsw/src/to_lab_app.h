@@ -1,7 +1,7 @@
 /************************************************************************
- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+ * NASA Docket No. GSC-19,200-1, and identified as "cFS Draco"
  *
- * Copyright (c) 2020 United States Government as represented by the
+ * Copyright (c) 2023 United States Government as represented by the
  * Administrator of the National Aeronautics and Space Administration.
  * All Rights Reserved.
  *
@@ -24,41 +24,85 @@
 #ifndef TO_LAB_APP_H
 #define TO_LAB_APP_H
 
-#include "cfe.h"
-
-#include <errno.h>
-#include <string.h>
-#include <unistd.h>
-
 #include "common_types.h"
 #include "osapi.h"
+#include "cfe.h"
 
-/*****************************************************************************/
+#include "to_lab_mission_cfg.h"
+#include "to_lab_platform_cfg.h"
+#include "to_lab_cmds.h"
+#include "to_lab_dispatch.h"
+#include "to_lab_msg.h"
+#include "to_lab_tbl.h"
 
-#define TO_LAB_TASK_MSEC 100 /* run at 10 Hz */
-#define TO_LAB_UNUSED    CFE_SB_MSGID_RESERVED
-
-/**
- * Depth of pipe for commands to the TO_LAB application itself
- */
-#define TO_LAB_CMD_PIPE_DEPTH 8
-
-/**
- * Depth of pipe for telemetry forwarded through the TO_LAB application
- */
-#define TO_LAB_TLM_PIPE_DEPTH OS_QUEUE_MAX_DEPTH
-
-#define cfgTLM_ADDR        "192.168.1.81"
-#define cfgTLM_PORT        5013
-#define TO_LAB_VERSION_NUM "5.1.0"
-
-/******************************************************************************/
+/************************************************************************
+** Type Definitions
+*************************************************************************/
 
 /*
-** Prototypes Section
+** Status Codes are 32 bit values (format defined in cfe_error.h).
+** A snippet of the format is shown below, for reference:
+**
+**  3 3 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1
+**  1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0
+** +---+---+-----+-----------------+-------------------------------+
+** |Sev| R | Srv | Mission Defined |               Code            |
+** +---+---+-----+-----------------+-------------------------------+
+**
+** As indicated above:
+** - bits 24 down to 16 indicate the "mission defined" group
+** - bits 15 down to 0 indicate the status codes within that group
+**
+** Instead of defining a TO_LAB-specific success value, CFE_SUCCESS is used.
+** If an "informational" severity code is needed, it can be added below.
 */
-void TO_LAB_AppMain(void);
+#define TO_LAB_STATUS_IDENTIFIER              ((CFE_Status_t)0x00010000)
+#define TO_LAB_ERROR_CODES                    ((CFE_Status_t)CFE_SEVERITY_ERROR | TO_LAB_STATUS_IDENTIFIER)
+#define TO_LAB_ERROR_MAX_PACKET_LIMIT_REACHED ((CFE_Status_t)TO_LAB_ERROR_CODES | 0x0001)
+#define TO_LAB_ERROR_ADD_PACKET_BUF_LIMIT_ERR ((CFE_Status_t)TO_LAB_ERROR_CODES | 0x0002)
+#define TO_LAB_ERROR_ADD_PACKET_REDUNDANT_ERR ((CFE_Status_t)TO_LAB_ERROR_CODES | 0x0003)
+#define TO_LAB_ERROR_RM_PACKET_MISSING_ERR    ((CFE_Status_t)TO_LAB_ERROR_CODES | 0x0004)
+
+/**
+ * TO global data structure
+ */
+typedef struct
+{
+    CFE_SB_PipeId_t Tlm_pipe;
+    CFE_SB_PipeId_t Cmd_pipe;
+    osal_id_t       TLMsockid;
+    bool            downlink_on;
+    char            tlm_dest_IP[17];
+    bool            suppress_sendto;
+    bool            AllowPassthru;
+
+    TO_LAB_HkTlm_t        HkTlm;
+    TO_LAB_DataTypesTlm_t DataTypesTlm;
+
+    TO_LAB_Subs_t   *SubsTblPtr;
+    CFE_TBL_Handle_t SubsTblHandle;
+    CFE_SB_MsgId_t   ActiveSubs[TO_LAB_MISSION_MAX_SUBSCRIPTIONS];
+    uint16           ActiveSubCount;
+
+} TO_LAB_GlobalData_t;
+
+/************************************************************************
+ * Function Prototypes
+ ************************************************************************/
+
+void         TO_LAB_AppMain(void);
+void         TO_LAB_openTLM(void);
+int32        TO_LAB_init(void);
+void         TO_LAB_process_commands(void);
+void         TO_LAB_forward_telemetry(void);
+CFE_Status_t TO_LAB_ValidateSubTable(void *TblPtr);
+uint16       TO_LAB_UnsubscribeFromTlmPipe(void);
+uint16       TO_LAB_UpdateSubscriptionsFromTable(void);
+void         TO_LAB_ManageTables(void);
 
 /******************************************************************************/
+
+/* Global State Object */
+extern TO_LAB_GlobalData_t TO_LAB_Global;
 
 #endif

@@ -1,7 +1,7 @@
 /************************************************************************
- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+ * NASA Docket No. GSC-19,200-1, and identified as "cFS Draco"
  *
- * Copyright (c) 2020 United States Government as represented by the
+ * Copyright (c) 2023 United States Government as represented by the
  * Administrator of the National Aeronautics and Space Administration.
  * All Rights Reserved.
  *
@@ -18,25 +18,12 @@
 
 /**
  * @file
- *   Define TO Lab CPU specific subscription table
+ *   Define TO Lab Performance IDs
  */
-#ifndef TO_LAB_SUB_TABLE_H
-#define TO_LAB_SUB_TABLE_H
+#ifndef DEFAULT_TO_LAB_PERFIDS_H
+#define DEFAULT_TO_LAB_PERFIDS_H
 
-#include "cfe_msgids.h"
-#include "cfe_platform_cfg.h"
-#include "cfe_sb.h"
-
-typedef struct
-{
-    CFE_SB_MsgId_t Stream;
-    CFE_SB_Qos_t   Flags;
-    uint16         BufLimit;
-} TO_LAB_Sub_t;
-
-typedef struct
-{
-    TO_LAB_Sub_t Subs[CFE_PLATFORM_SB_MAX_MSG_IDS];
-} TO_LAB_Subs_t;
+#define TO_LAB_MAIN_TASK_PERF_ID   34
+#define TO_LAB_SOCKET_SEND_PERF_ID 35
 
 #endif

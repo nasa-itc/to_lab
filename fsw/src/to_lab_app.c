@@ -1,7 +1,7 @@
 /************************************************************************
- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+ * NASA Docket No. GSC-19,200-1, and identified as "cFS Draco"
  *
- * Copyright (c) 2020 United States Government as represented by the
+ * Copyright (c) 2023 United States Government as represented by the
  * Administrator of the National Aeronautics and Space Administration.
  * All Rights Reserved.
  *
@@ -21,65 +21,22 @@
  *  This file contains the source code for the TO lab application
  */
 
+#include "cfe.h"
+#include "cfe_config.h"
+
 #include "to_lab_app.h"
-#include "to_lab_msg.h"
-#include "to_lab_events.h"
+#include "to_lab_encode.h"
+#include "to_lab_eventids.h"
 #include "to_lab_msgids.h"
 #include "to_lab_perfids.h"
 #include "to_lab_version.h"
-#include "to_lab_sub_table.h"
-
-/* Start additional includes for hostname snippet */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netdb.h>
-#include <arpa/inet.h>
-/* End additional includes for hostname snippet */
+#include "to_lab_msg.h"
+#include "to_lab_tbl.h"
 
 /*
-** Global Data Section
+** TO Global Data Section
 */
-typedef struct
-{
-    CFE_SB_PipeId_t Tlm_pipe;
-    CFE_SB_PipeId_t Cmd_pipe;
-    osal_id_t       TLMsockid;
-    bool            downlink_on;
-    char            tlm_dest_IP[17];
-    bool            suppress_sendto;
-
-    TO_LAB_HkTlm_t        HkTlm;
-    TO_LAB_DataTypesTlm_t DataTypesTlm;
-} TO_LAB_GlobalData_t;
-
 TO_LAB_GlobalData_t TO_LAB_Global;
-
-TO_LAB_Subs_t *  TO_LAB_Subs;
-CFE_TBL_Handle_t TO_SubTblHandle;
-
-/*
-** Prototypes Section
-*/
-void  TO_LAB_openTLM(void);
-int32 TO_LAB_init(void);
-void  TO_LAB_exec_local_command(CFE_SB_Buffer_t *SBBufPtr);
-void  TO_LAB_process_commands(void);
-void  TO_LAB_forward_telemetry(void);
-
-/*
- * Individual Command Handler prototypes
- */
-int32 TO_LAB_AddPacket(const TO_LAB_AddPacketCmd_t *data);
-int32 TO_LAB_Noop(const TO_LAB_NoopCmd_t *data);
-int32 TO_LAB_EnableOutput(const TO_LAB_EnableOutputCmd_t *data);
-int32 TO_LAB_RemoveAll(const TO_LAB_RemoveAllCmd_t *data);
-int32 TO_LAB_RemovePacket(const TO_LAB_RemovePacketCmd_t *data);
-int32 TO_LAB_ResetCounters(const TO_LAB_ResetCountersCmd_t *data);
-int32 TO_LAB_SendDataTypes(const TO_LAB_SendDataTypesCmd_t *data);
-int32 TO_LAB_SendHousekeeping(const CFE_MSG_CommandHeader_t *data);
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                   */
@@ -88,8 +45,8 @@ int32 TO_LAB_SendHousekeeping(const CFE_MSG_CommandHeader_t *data);
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 void TO_LAB_AppMain(void)
 {
-    uint32 RunStatus = CFE_ES_RunStatus_APP_RUN;
-    int32  status;
+    uint32       RunStatus = CFE_ES_RunStatus_APP_RUN;
+    CFE_Status_t status;
 
     CFE_ES_PerfLogEntry(TO_LAB_MAIN_TASK_PERF_ID);
 
@@ -97,7 +54,18 @@ void TO_LAB_AppMain(void)
 
     if (status != CFE_SUCCESS)
     {
-        return;
+        /*
+        ** Set request to terminate main loop...
+        */
+        RunStatus = CFE_ES_RunStatus_APP_ERROR;
+    }
+    else
+    {
+        /* Defer subscribing until the system is operational will avoid
+         * possibly seeing MsgLimit errors due to the apps sending many
+         * events at start up */
+        CFE_ES_WaitForStartupSync(TO_LAB_STARTUP_SYNC_TIMEOUT);
+        TO_LAB_UpdateSubscriptionsFromTable();
     }
 
     /*
@@ -107,13 +75,15 @@ void TO_LAB_AppMain(void)
     {
         CFE_ES_PerfLogExit(TO_LAB_MAIN_TASK_PERF_ID);
 
-        OS_TaskDelay(TO_LAB_TASK_MSEC); /*2 Hz*/
+        /* NOTE: activity in this function is indicated by TO_LAB_SOCKET_SEND_PERF_ID,
+         * so it does not need to be included within TO_LAB_MAIN_TASK_PERF_ID. */
+        TO_LAB_forward_telemetry();
 
         CFE_ES_PerfLogEntry(TO_LAB_MAIN_TASK_PERF_ID);
 
-        TO_LAB_forward_telemetry();
-
         TO_LAB_process_commands();
+
+        TO_LAB_ManageTables();
     }
 
     CFE_ES_ExitApp(RunStatus);
@@ -138,159 +108,142 @@ void TO_LAB_delete_callback(void)
 /* TO_LAB_init() -- TO initialization                              */
 /*                                                                 */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_init(void)
+CFE_Status_t TO_LAB_init(void)
 {
-    int32  status;
-    char   PipeName[16];
-    uint16 PipeDepth;
-    uint16 i;
-    char   ToTlmPipeName[16];
-    uint16 ToTlmPipeDepth;
+    CFE_Status_t status;
+    char         PipeName[16];
+    uint16       PipeDepth;
+    char         ToTlmPipeName[16];
+    uint16       ToTlmPipeDepth;
+    void        *TblPtr;
+    char         VersionString[TO_LAB_CFG_MAX_VERSION_STR_LEN];
 
-    TO_LAB_Global.downlink_on = false;
-    PipeDepth                 = TO_LAB_CMD_PIPE_DEPTH;
+    /* Zero out the global data structure */
+    memset(&TO_LAB_Global, 0, sizeof(TO_LAB_Global));
+
+    TO_LAB_Global.AllowPassthru = true;
+    TO_LAB_Global.downlink_on   = false;
+    PipeDepth                   = TO_LAB_PLATFORM_CMD_PIPE_DEPTH;
     strcpy(PipeName, "TO_LAB_CMD_PIPE");
-    ToTlmPipeDepth = TO_LAB_TLM_PIPE_DEPTH;
+    ToTlmPipeDepth = TO_LAB_PLATFORM_TLM_PIPE_DEPTH;
     strcpy(ToTlmPipeName, "TO_LAB_TLM_PIPE");
 
     /*
     ** Register with EVS
     */
-    CFE_EVS_Register(NULL, 0, CFE_EVS_EventFilter_BINARY);
-    /*
-    ** Initialize housekeeping packet (clear user data area)...
-    */
-    CFE_MSG_Init(CFE_MSG_PTR(TO_LAB_Global.HkTlm.TelemetryHeader), CFE_SB_ValueToMsgId(TO_LAB_HK_TLM_MID),
-                 sizeof(TO_LAB_Global.HkTlm));
-
-    status = CFE_TBL_Register(&TO_SubTblHandle, "TO_LAB_Subs", sizeof(*TO_LAB_Subs), CFE_TBL_OPT_DEFAULT, NULL);
-
+    status = CFE_EVS_Register(NULL, 0, CFE_EVS_EventFilter_BINARY);
     if (status != CFE_SUCCESS)
     {
-        CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't register table status %i",
-                          __LINE__, (int)status);
-        return status;
+        CFE_ES_WriteToSysLog("TO_LAB: Error registering for Event Services, RC = 0x%08X\n", (unsigned int)status);
     }
 
-    status = CFE_TBL_Load(TO_SubTblHandle, CFE_TBL_SRC_FILE, "/cf/to_lab_sub.tbl");
-
-    if (status != CFE_SUCCESS)
+    if (status == CFE_SUCCESS)
     {
-        CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't load table status %i", __LINE__,
-                          (int)status);
-        return status;
+        /*
+        ** Initialize housekeeping packet (clear user data area)...
+        */
+        CFE_MSG_Init(CFE_MSG_PTR(TO_LAB_Global.HkTlm.TelemetryHeader),
+                     CFE_SB_ValueToMsgId(TO_LAB_HK_TLM_MID),
+                     sizeof(TO_LAB_Global.HkTlm));
+
+        status = CFE_TBL_Register(&TO_LAB_Global.SubsTblHandle,
+                                  "Subscriptions",
+                                  sizeof(TO_LAB_Subs_t),
+                                  CFE_TBL_OPT_DEFAULT,
+                                  TO_LAB_ValidateSubTable);
+
+        if (status != CFE_SUCCESS)
+        {
+            CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID,
+                              CFE_EVS_EventType_ERROR,
+                              "L%d TO Can't register table status %i",
+                              __LINE__,
+                              (int)status);
+        }
     }
 
-    status = CFE_TBL_GetAddress((void *)&TO_LAB_Subs, TO_SubTblHandle);
-
-    if (status != CFE_SUCCESS && status != CFE_TBL_INFO_UPDATED)
+    if (status == CFE_SUCCESS)
     {
-        CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't get table addr status %i",
-                          __LINE__, (int)status);
-        return status;
+        status = CFE_TBL_Load(TO_LAB_Global.SubsTblHandle, CFE_TBL_SRC_FILE, "/cf/to_lab_sub.tbl");
+
+        if (status != CFE_SUCCESS)
+        {
+            CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID,
+                              CFE_EVS_EventType_ERROR,
+                              "L%d TO Can't load table status %i",
+                              __LINE__,
+                              (int)status);
+        }
     }
 
-    /* Subscribe to my commands */
-    status = CFE_SB_CreatePipe(&TO_LAB_Global.Cmd_pipe, PipeDepth, PipeName);
+    if (status == CFE_SUCCESS)
+    {
+        status = CFE_TBL_GetAddress((void **)&TblPtr, TO_LAB_Global.SubsTblHandle);
+
+        if (status != CFE_SUCCESS && status != CFE_TBL_INFO_UPDATED)
+        {
+            CFE_EVS_SendEvent(TO_LAB_TBL_ERR_EID,
+                              CFE_EVS_EventType_ERROR,
+                              "L%d TO Can't get table addr status %i",
+                              __LINE__,
+                              (int)status);
+        }
+    }
+
+    if (status == CFE_SUCCESS || status == CFE_TBL_INFO_UPDATED)
+    {
+        TO_LAB_Global.SubsTblPtr = TblPtr; /* Save returned address */
+
+        /* Subscribe to my commands */
+        status = CFE_SB_CreatePipe(&TO_LAB_Global.Cmd_pipe, PipeDepth, PipeName);
+        if (status != CFE_SUCCESS)
+        {
+            CFE_EVS_SendEvent(TO_LAB_CR_PIPE_ERR_EID,
+                              CFE_EVS_EventType_ERROR,
+                              "L%d TO Can't create cmd pipe status %i",
+                              __LINE__,
+                              (int)status);
+        }
+    }
+
     if (status == CFE_SUCCESS)
     {
         CFE_SB_Subscribe(CFE_SB_ValueToMsgId(TO_LAB_CMD_MID), TO_LAB_Global.Cmd_pipe);
         CFE_SB_Subscribe(CFE_SB_ValueToMsgId(TO_LAB_SEND_HK_MID), TO_LAB_Global.Cmd_pipe);
-    }
-    else
-        CFE_EVS_SendEvent(TO_LAB_CRCMDPIPE_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't create cmd pipe status %i",
-                          __LINE__, (int)status);
 
-    /* Create TO TLM pipe */
-    status = CFE_SB_CreatePipe(&TO_LAB_Global.Tlm_pipe, ToTlmPipeDepth, ToTlmPipeName);
-    if (status != CFE_SUCCESS)
-    {
-        CFE_EVS_SendEvent(TO_LAB_TLMPIPE_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't create Tlm pipe status %i",
-                          __LINE__, (int)status);
-    }
-
-    /* Subscriptions for TLM pipe*/
-    for (i = 0; (i < (sizeof(TO_LAB_Subs->Subs) / sizeof(TO_LAB_Subs->Subs[0]))); i++)
-    {
-        if (!CFE_SB_IsValidMsgId(TO_LAB_Subs->Subs[i].Stream))
-        {
-            /* Only process until invalid MsgId (aka TO_LAB_UNUSED) is found*/
-            break;
-        }
-        else if (CFE_SB_IsValidMsgId(TO_LAB_Subs->Subs[i].Stream))
-        {
-            status = CFE_SB_SubscribeEx(TO_LAB_Subs->Subs[i].Stream, TO_LAB_Global.Tlm_pipe, TO_LAB_Subs->Subs[i].Flags,
-                                        TO_LAB_Subs->Subs[i].BufLimit);
-        }
-
+        /* Create TO TLM pipe */
+        status = CFE_SB_CreatePipe(&TO_LAB_Global.Tlm_pipe, ToTlmPipeDepth, ToTlmPipeName);
         if (status != CFE_SUCCESS)
-            CFE_EVS_SendEvent(TO_LAB_SUBSCRIBE_ERR_EID, CFE_EVS_EventType_ERROR,
-                              "L%d TO Can't subscribe to stream 0x%x status %i", __LINE__,
-                              (unsigned int)CFE_SB_MsgIdToValue(TO_LAB_Subs->Subs[i].Stream), (int)status);
+        {
+            CFE_EVS_SendEvent(TO_LAB_TLMPIPE_ERR_EID,
+                              CFE_EVS_EventType_ERROR,
+                              "L%d TO Can't create Tlm pipe status %i",
+                              __LINE__,
+                              (int)status);
+        }
+    }
+
+    if (status == CFE_SUCCESS)
+    {
+        CFE_Config_GetVersionString(VersionString,
+                                    TO_LAB_CFG_MAX_VERSION_STR_LEN,
+                                    "TO Lab",
+                                    TO_LAB_VERSION,
+                                    TO_LAB_BUILD_CODENAME,
+                                    TO_LAB_LAST_OFFICIAL);
+
+        CFE_EVS_SendEvent(TO_LAB_INIT_INF_EID,
+                          CFE_EVS_EventType_INFORMATION,
+                          "TO Lab Initialized.%s, Awaiting enable command.",
+                          VersionString);
     }
 
     /*
-    ** Install the delete handler
-    */
+     ** Install the delete handler
+     */
     OS_TaskInstallDeleteHandler(&TO_LAB_delete_callback);
 
-    CFE_EVS_SendEvent(TO_LAB_INIT_INF_EID, CFE_EVS_EventType_INFORMATION,
-                      "TO Lab Initialized.%s, Awaiting enable command.", TO_LAB_VERSION_STRING);
-
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_EnableOutput() -- TLM output enabled                     */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_EnableOutput(const TO_LAB_EnableOutputCmd_t *data)
-{
-    const TO_LAB_EnableOutput_Payload_t *pCmd = &data->Payload;
-
-    (void)CFE_SB_MessageStringGet(TO_LAB_Global.tlm_dest_IP, pCmd->dest_IP, "", 
-                                  sizeof(TO_LAB_Global.tlm_dest_IP), sizeof(pCmd->dest_IP));
-
-    TO_LAB_Global.suppress_sendto = false;
-    CFE_EVS_SendEvent(TO_LAB_TLMOUTENA_INF_EID, CFE_EVS_EventType_INFORMATION, 
-                      "TO telemetry output enabled for IP %s", TO_LAB_Global.tlm_dest_IP);
-
-    if (!TO_LAB_Global.downlink_on) /* Then turn it on, otherwise we will just switch destination addresses */
-    {
-        TO_LAB_openTLM();
-        TO_LAB_Global.downlink_on = true;
-    }
-
-    struct addrinfo hints, *res, *p;
-    void *addr;
-    char resolved_ip[INET_ADDRSTRLEN] = "0.0.0.0"; // Default to 0.0.0.0 in case of failure
-
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;  // Use AF_UNSPEC for IPv6 support if needed
-    hints.ai_socktype = SOCK_STREAM;
-
-    if (getaddrinfo(TO_LAB_Global.tlm_dest_IP, NULL, &hints, &res) == 0)
-    {
-        for (p = res; p != NULL; p = p->ai_next)
-        {
-            struct sockaddr_in *ipv4 = (struct sockaddr_in *)p->ai_addr;
-            addr = &(ipv4->sin_addr);
-
-            // Convert to string and store in TO_LAB_Global.tlm_dest_IP
-            if (inet_ntop(p->ai_family, addr, resolved_ip, sizeof(resolved_ip)) != NULL)
-            {
-                strncpy(TO_LAB_Global.tlm_dest_IP, resolved_ip, sizeof(TO_LAB_Global.tlm_dest_IP));
-                ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-                freeaddrinfo(res);
-                return CFE_SUCCESS;
-            }
-        }
-        freeaddrinfo(res);
-    }
-
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
+    return status;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -301,175 +254,19 @@ int32 TO_LAB_EnableOutput(const TO_LAB_EnableOutputCmd_t *data)
 void TO_LAB_process_commands(void)
 {
     CFE_SB_Buffer_t *SBBufPtr;
-    CFE_SB_MsgId_t   MsgId = CFE_SB_INVALID_MSG_ID;
+    CFE_Status_t     Status;
 
+    /* Exit command processing loop if no message received. */
     while (1)
     {
-        switch (CFE_SB_ReceiveBuffer(&SBBufPtr, TO_LAB_Global.Cmd_pipe, CFE_SB_POLL))
+        Status = CFE_SB_ReceiveBuffer(&SBBufPtr, TO_LAB_Global.Cmd_pipe, CFE_SB_POLL);
+        if (Status != CFE_SUCCESS)
         {
-            case CFE_SUCCESS:
-
-                CFE_MSG_GetMsgId(&SBBufPtr->Msg, &MsgId);
-
-                /* For SB return statuses that imply a message: process it. */
-                switch (CFE_SB_MsgIdToValue(MsgId))
-                {
-                    case TO_LAB_CMD_MID:
-                        TO_LAB_exec_local_command(SBBufPtr);
-                        break;
-
-                    case TO_LAB_SEND_HK_MID:
-                        TO_LAB_SendHousekeeping((const CFE_MSG_CommandHeader_t *)SBBufPtr);
-                        break;
-
-                    default:
-                        CFE_EVS_SendEvent(TO_LAB_MSGID_ERR_EID, CFE_EVS_EventType_ERROR,
-                                          "L%d TO: Invalid Msg ID Rcvd 0x%x", __LINE__,
-                                          (unsigned int)CFE_SB_MsgIdToValue(MsgId));
-                        break;
-                }
-                break;
-            default:
-                /* Exit command processing loop if no message received. */
-                return;
+            break;
         }
+
+        TO_LAB_TaskPipe(SBBufPtr);
     }
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/*  TO_LAB_exec_local_command() -- Process local message           */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-void TO_LAB_exec_local_command(CFE_SB_Buffer_t *SBBufPtr)
-{
-    CFE_MSG_FcnCode_t CommandCode = 0;
-
-    CFE_MSG_GetFcnCode(&SBBufPtr->Msg, &CommandCode);
-
-    switch (CommandCode)
-    {
-        case TO_LAB_NOOP_CC:
-            TO_LAB_Noop((const TO_LAB_NoopCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_RESET_STATUS_CC:
-            TO_LAB_ResetCounters((const TO_LAB_ResetCountersCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_SEND_DATA_TYPES_CC:
-            TO_LAB_SendDataTypes((const TO_LAB_SendDataTypesCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_ADD_PKT_CC:
-            TO_LAB_AddPacket((const TO_LAB_AddPacketCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_REMOVE_PKT_CC:
-            TO_LAB_RemovePacket((const TO_LAB_RemovePacketCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_REMOVE_ALL_PKT_CC:
-            TO_LAB_RemoveAll((const TO_LAB_RemoveAllCmd_t *)SBBufPtr);
-            break;
-
-        case TO_LAB_OUTPUT_ENABLE_CC:
-            TO_LAB_EnableOutput((const TO_LAB_EnableOutputCmd_t *)SBBufPtr);
-            break;
-
-        default:
-            CFE_EVS_SendEvent(TO_LAB_FNCODE_ERR_EID, CFE_EVS_EventType_ERROR,
-                              "L%d TO: Invalid Function Code Rcvd In Ground Command 0x%x", __LINE__,
-                              (unsigned int)CommandCode);
-            ++TO_LAB_Global.HkTlm.Payload.CommandErrorCounter;
-    }
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_Noop() -- Noop Handler                                   */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_Noop(const TO_LAB_NoopCmd_t *data)
-{
-    CFE_EVS_SendEvent(TO_LAB_NOOP_INF_EID, CFE_EVS_EventType_INFORMATION, "No-op command");
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_ResetCounters() -- Reset counters                        */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_ResetCounters(const TO_LAB_ResetCountersCmd_t *data)
-{
-    TO_LAB_Global.HkTlm.Payload.CommandErrorCounter = 0;
-    TO_LAB_Global.HkTlm.Payload.CommandCounter      = 0;
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_SendDataTypes()  -- Output data types                    */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_SendDataTypes(const TO_LAB_SendDataTypesCmd_t *data)
-{
-    int16 i;
-    char  string_variable[10] = "ABCDEFGHIJ";
-
-    /* initialize data types packet */
-    CFE_MSG_Init(CFE_MSG_PTR(TO_LAB_Global.DataTypesTlm.TelemetryHeader), CFE_SB_ValueToMsgId(TO_LAB_DATA_TYPES_MID),
-                 sizeof(TO_LAB_Global.DataTypesTlm));
-
-    CFE_SB_TimeStampMsg(CFE_MSG_PTR(TO_LAB_Global.DataTypesTlm.TelemetryHeader));
-
-    /* initialize the packet data */
-    TO_LAB_Global.DataTypesTlm.Payload.synch = 0x6969;
-#if 0
-    TO_LAB_Global.DataTypesTlm.Payload.bit1 = 1;
-    TO_LAB_Global.DataTypesTlm.Payload.bit2 = 0;
-    TO_LAB_Global.DataTypesTlm.Payload.bit34 = 2;
-    TO_LAB_Global.DataTypesTlm.Payload.bit56 = 3;
-    TO_LAB_Global.DataTypesTlm.Payload.bit78 = 1;
-    TO_LAB_Global.DataTypesTlm.Payload.nibble1 = 0xA;
-    TO_LAB_Global.DataTypesTlm.Payload.nibble2 = 0x4;
-#endif
-    TO_LAB_Global.DataTypesTlm.Payload.bl1 = false;
-    TO_LAB_Global.DataTypesTlm.Payload.bl2 = true;
-    TO_LAB_Global.DataTypesTlm.Payload.b1  = 16;
-    TO_LAB_Global.DataTypesTlm.Payload.b2  = 127;
-    TO_LAB_Global.DataTypesTlm.Payload.b3  = 0x7F;
-    TO_LAB_Global.DataTypesTlm.Payload.b4  = 0x45;
-    TO_LAB_Global.DataTypesTlm.Payload.w1  = 0x2468;
-    TO_LAB_Global.DataTypesTlm.Payload.w2  = 0x7FFF;
-    TO_LAB_Global.DataTypesTlm.Payload.dw1 = 0x12345678;
-    TO_LAB_Global.DataTypesTlm.Payload.dw2 = 0x87654321;
-    TO_LAB_Global.DataTypesTlm.Payload.f1  = 90.01;
-    TO_LAB_Global.DataTypesTlm.Payload.f2  = .0000045;
-    TO_LAB_Global.DataTypesTlm.Payload.df1 = 99.9;
-    TO_LAB_Global.DataTypesTlm.Payload.df2 = .4444;
-
-    for (i = 0; i < 10; i++)
-        TO_LAB_Global.DataTypesTlm.Payload.str[i] = string_variable[i];
-
-    CFE_SB_TransmitMsg(CFE_MSG_PTR(TO_LAB_Global.DataTypesTlm.TelemetryHeader), true);
-
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_SendHousekeeping() -- HK status                          */
-/* Does not increment CommandCounter                               */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_SendHousekeeping(const CFE_MSG_CommandHeader_t *data)
-{
-    CFE_SB_TimeStampMsg(CFE_MSG_PTR(TO_LAB_Global.HkTlm.TelemetryHeader));
-    CFE_SB_TransmitMsg(CFE_MSG_PTR(TO_LAB_Global.HkTlm.TelemetryHeader), true);
-    return CFE_SUCCESS;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -484,88 +281,14 @@ void TO_LAB_openTLM(void)
     status = OS_SocketOpen(&TO_LAB_Global.TLMsockid, OS_SocketDomain_INET, OS_SocketType_DATAGRAM);
     if (status != OS_SUCCESS)
     {
-        CFE_EVS_SendEvent(TO_LAB_TLMOUTSOCKET_ERR_EID, CFE_EVS_EventType_ERROR, "L%d, TO TLM socket error: %d",
-                          __LINE__, (int)status);
+        CFE_EVS_SendEvent(TO_LAB_TLMOUTSOCKET_ERR_EID,
+                          CFE_EVS_EventType_ERROR,
+                          "L%d, TO TLM socket error: %d",
+                          __LINE__,
+                          (int)status);
     }
 
     /*---------------- Add static arp entries ----------------*/
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_AddPacket() -- Add packets                               */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_AddPacket(const TO_LAB_AddPacketCmd_t *data)
-{
-    const TO_LAB_AddPacket_Payload_t *pCmd = &data->Payload;
-    int32                             status;
-
-    status = CFE_SB_SubscribeEx(pCmd->Stream, TO_LAB_Global.Tlm_pipe, pCmd->Flags, pCmd->BufLimit);
-
-    if (status != CFE_SUCCESS)
-        CFE_EVS_SendEvent(TO_LAB_ADDPKT_ERR_EID, CFE_EVS_EventType_ERROR, "L%d TO Can't subscribe 0x%x status %i",
-                          __LINE__, (unsigned int)CFE_SB_MsgIdToValue(pCmd->Stream), (int)status);
-    else
-        CFE_EVS_SendEvent(TO_LAB_ADDPKT_INF_EID, CFE_EVS_EventType_INFORMATION,
-                          "L%d TO AddPkt 0x%x, QoS %d.%d, limit %d", __LINE__,
-                          (unsigned int)CFE_SB_MsgIdToValue(pCmd->Stream), pCmd->Flags.Priority,
-                          pCmd->Flags.Reliability, pCmd->BufLimit);
-
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_RemovePacket() -- Remove Packet                          */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_RemovePacket(const TO_LAB_RemovePacketCmd_t *data)
-{
-    const TO_LAB_RemovePacket_Payload_t *pCmd = &data->Payload;
-    int32                                status;
-
-    status = CFE_SB_Unsubscribe(pCmd->Stream, TO_LAB_Global.Tlm_pipe);
-    if (status != CFE_SUCCESS)
-        CFE_EVS_SendEvent(TO_LAB_REMOVEPKT_ERR_EID, CFE_EVS_EventType_ERROR,
-                          "L%d TO Can't Unsubscribe to Stream 0x%x, status %i", __LINE__,
-                          (unsigned int)CFE_SB_MsgIdToValue(pCmd->Stream), (int)status);
-    else
-        CFE_EVS_SendEvent(TO_LAB_REMOVEPKT_INF_EID, CFE_EVS_EventType_INFORMATION, "L%d TO RemovePkt 0x%x", __LINE__,
-                          (unsigned int)CFE_SB_MsgIdToValue(pCmd->Stream));
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
-}
-
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-/*                                                                 */
-/* TO_LAB_RemoveAll() --  Remove All Packets                       */
-/*                                                                 */
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-int32 TO_LAB_RemoveAll(const TO_LAB_RemoveAllCmd_t *data)
-{
-    int32 status;
-    int   i;
-
-    for (i = 0; (i < (sizeof(TO_LAB_Subs->Subs) / sizeof(TO_LAB_Subs->Subs[0]))); i++)
-    {
-        if (CFE_SB_IsValidMsgId(TO_LAB_Subs->Subs[i].Stream))
-        {
-            status = CFE_SB_Unsubscribe(TO_LAB_Subs->Subs[i].Stream, TO_LAB_Global.Tlm_pipe);
-
-            if (status != CFE_SUCCESS)
-                CFE_EVS_SendEvent(TO_LAB_REMOVEALLPTKS_ERR_EID, CFE_EVS_EventType_ERROR,
-                                  "L%d TO Can't Unsubscribe to stream 0x%x status %i", __LINE__,
-                                  (unsigned int)CFE_SB_MsgIdToValue(TO_LAB_Subs->Subs[i].Stream), (int)status);
-        }
-    }
-
-    CFE_EVS_SendEvent(TO_LAB_REMOVEALLPKTS_INF_EID, CFE_EVS_EventType_INFORMATION,
-                      "L%d TO Unsubscribed to all Commands and Telemetry", __LINE__);
-
-    ++TO_LAB_Global.HkTlm.Payload.CommandCounter;
-    return CFE_SUCCESS;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -576,45 +299,266 @@ int32 TO_LAB_RemoveAll(const TO_LAB_RemoveAllCmd_t *data)
 void TO_LAB_forward_telemetry(void)
 {
     OS_SockAddr_t    d_addr;
-    int32            status;
-    int32            CFE_SB_status;
-    size_t           size;
+    int32            OsStatus;
+    CFE_Status_t     CfeStatus;
     CFE_SB_Buffer_t *SBBufPtr;
+    const void      *NetBufPtr;
+    size_t           NetBufSize;
+    uint32           PktCount = 0;
+    uint16           PortNum  = TO_LAB_MISSION_TLM_PORT + CFE_PSP_GetProcessorId() - 1;
 
     OS_SocketAddrInit(&d_addr, OS_SocketDomain_INET);
-    OS_SocketAddrSetPort(&d_addr, cfgTLM_PORT);
+    OS_SocketAddrSetPort(&d_addr, PortNum);
     OS_SocketAddrFromString(&d_addr, TO_LAB_Global.tlm_dest_IP);
-    status = 0;
+    OsStatus = 0;
 
     do
     {
-        CFE_SB_status = CFE_SB_ReceiveBuffer(&SBBufPtr, TO_LAB_Global.Tlm_pipe, CFE_SB_POLL);
+        CfeStatus = CFE_SB_ReceiveBuffer(&SBBufPtr, TO_LAB_Global.Tlm_pipe, TO_LAB_PLATFORM_TLM_PIPE_TIMEOUT);
 
-        if ((CFE_SB_status == CFE_SUCCESS) && (TO_LAB_Global.suppress_sendto == false))
+        if ((CfeStatus == CFE_SUCCESS) && (TO_LAB_Global.suppress_sendto == false))
         {
-            CFE_MSG_GetSize(&SBBufPtr->Msg, &size);
+            OsStatus = OS_SUCCESS;
 
             if (TO_LAB_Global.downlink_on == true)
             {
                 CFE_ES_PerfLogEntry(TO_LAB_SOCKET_SEND_PERF_ID);
 
-                status = OS_SocketSendTo(TO_LAB_Global.TLMsockid, SBBufPtr, size, &d_addr);
+                CfeStatus = TO_LAB_EncodeOutputMessage(SBBufPtr, &NetBufPtr, &NetBufSize);
+
+                if (CfeStatus != CFE_SUCCESS)
+                {
+                    CFE_EVS_SendEvent(TO_LAB_ENCODE_ERR_EID,
+                                      CFE_EVS_EventType_ERROR,
+                                      "Error packing output: %d\n",
+                                      (int)CfeStatus);
+                }
+                else
+                {
+                    OsStatus = OS_SocketSendTo(TO_LAB_Global.TLMsockid, NetBufPtr, NetBufSize, &d_addr);
+                }
 
                 CFE_ES_PerfLogExit(TO_LAB_SOCKET_SEND_PERF_ID);
             }
-            else
+
+            if (OsStatus < 0)
             {
-                status = 0;
-            }
-            if (status < 0)
-            {
-                CFE_EVS_SendEvent(TO_LAB_TLMOUTSTOP_ERR_EID, CFE_EVS_EventType_ERROR,
-                                  "L%d TO sendto error %d. Tlm output suppressed\n", __LINE__, (int)status);
+                CFE_EVS_SendEvent(TO_LAB_TLMOUTSTOP_ERR_EID,
+                                  CFE_EVS_EventType_ERROR,
+                                  "L%d TO sendto error %d. Tlm output suppressed\n",
+                                  __LINE__,
+                                  (int)OsStatus);
                 TO_LAB_Global.suppress_sendto = true;
             }
         }
         /* If CFE_SB_status != CFE_SUCCESS, then no packet was received from CFE_SB_ReceiveBuffer() */
-    } while (CFE_SB_status == CFE_SUCCESS);
+
+        PktCount++;
+    } while (CfeStatus == CFE_SUCCESS && PktCount < TO_LAB_PLATFORM_MAX_TLM_PKTS);
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/*                                                                 */
+/* TO_LAB_ValidateSubTable() -- Validate subscription table input  */
+/*                                                                 */
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+CFE_Status_t TO_LAB_ValidateSubTable(void *TblPtr)
+{
+    TO_LAB_Subs_t *SubsTblPtr;
+    TO_LAB_Sub_t  *SubEntry;
+    CFE_Status_t   ValidationStatus = CFE_SUCCESS; /* default to success unless error is found */
+    uint16         TableIndex;
+
+    if (TblPtr == NULL)
+    {
+        CFE_EVS_SendEvent(TO_LAB_TBL_PTR_NULL_ERR_EID,
+                          CFE_EVS_EventType_ERROR,
+                          "L%d TO Lab Table Validation Error: null table pointer input",
+                          __LINE__);
+        ValidationStatus = CFE_STATUS_VALIDATION_FAILURE;
+    }
+    else
+    {
+        /* Loop through table entries and validate each entry */
+        SubsTblPtr = (TO_LAB_Subs_t *)TblPtr;
+        for (TableIndex = 0; TableIndex < TO_LAB_MISSION_MAX_SUBSCRIPTIONS; TableIndex++)
+        {
+            SubEntry = &SubsTblPtr->Subs[TableIndex];
+            if (!CFE_SB_IsValidMsgId(SubEntry->Stream))
+            {
+                /* An invalid MsgId indicates the end of the table */
+                break;
+            }
+            else if (SubEntry->BufLimit > TO_LAB_PLATFORM_TLM_PIPE_DEPTH)
+            {
+                CFE_EVS_SendEvent(TO_LAB_TBL_BUF_LIMIT_ERR_EID,
+                                  CFE_EVS_EventType_ERROR,
+                                  "L%d TO Lab Table Validation Error: entry %u buf limit %u above max %u",
+                                  __LINE__,
+                                  TableIndex,
+                                  SubEntry->BufLimit,
+                                  TO_LAB_PLATFORM_TLM_PIPE_DEPTH);
+                ValidationStatus = CFE_STATUS_VALIDATION_FAILURE;
+            }
+        }
+    }
+
+    return ValidationStatus;
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/*                                                                 */
+/* TO_LAB_UnsubscribeFromTlmPipe() -- Unsubscribe from telem pipe  */
+/*                                                                 */
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+uint16 TO_LAB_UnsubscribeFromTlmPipe(void)
+{
+    CFE_Status_t    UnsubscribeResult;
+    uint16          ActiveSubsIndex;
+    CFE_SB_MsgId_t *MsgIdPtr;
+    uint16          UnsubscribeCount = 0;
+
+    /* Loop through table entries and attempt to subscribe to each packet */
+    for (ActiveSubsIndex = 0; ActiveSubsIndex < TO_LAB_MISSION_MAX_SUBSCRIPTIONS; ActiveSubsIndex++)
+    {
+        MsgIdPtr = &TO_LAB_Global.ActiveSubs[ActiveSubsIndex];
+        if (CFE_SB_IsValidMsgId(*MsgIdPtr))
+        {
+            UnsubscribeResult = CFE_SB_Unsubscribe(*MsgIdPtr, TO_LAB_Global.Tlm_pipe);
+            if (UnsubscribeResult != CFE_SUCCESS)
+            {
+                CFE_EVS_SendEvent(TO_LAB_UNSUBSCRIBE_ERR_EID,
+                                  CFE_EVS_EventType_ERROR,
+                                  "L%d TO Lab can't unsubscribe from stream 0x%x status %i",
+                                  __LINE__,
+                                  (unsigned int)CFE_SB_MsgIdToValue(*MsgIdPtr),
+                                  (int)UnsubscribeResult);
+            }
+            else
+            {
+                TO_LAB_Global.ActiveSubs[ActiveSubsIndex] = CFE_SB_ValueToMsgId(0);
+                ++UnsubscribeCount;
+            }
+        }
+    }
+
+    /*
+    ** At this point, there should be no active subscriptions on the tlm pipe from table configs
+    */
+    TO_LAB_Global.ActiveSubCount = 0;
+
+    return UnsubscribeCount;
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/*                                                                 */
+/* TO_LAB_UpdateSubscriptionsFromTable() -- Update Subscriptions   */
+/*                                                                 */
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+uint16 TO_LAB_UpdateSubscriptionsFromTable(void)
+{
+    CFE_Status_t  SubscribeResult;
+    uint16        TableIndex;
+    TO_LAB_Sub_t *SubEntry;
+    uint16        NumberOfSubscriptions = 0;
+    bool          PrevEntryInvalid      = false;
+    uint8         NumInvalidEntries     = 0;
+
+    /* Clear previous subscriptions */
+    (void)TO_LAB_UnsubscribeFromTlmPipe();
+
+    /* Loop through table entries and attempt to subscribe to each packet */
+    for (TableIndex = 0; TableIndex < TO_LAB_MISSION_MAX_SUBSCRIPTIONS; TableIndex++)
+    {
+        SubEntry = &TO_LAB_Global.SubsTblPtr->Subs[TableIndex];
+        if (CFE_SB_IsValidMsgId(SubEntry->Stream))
+        {
+            SubscribeResult =
+                CFE_SB_SubscribeEx(SubEntry->Stream, TO_LAB_Global.Tlm_pipe, SubEntry->Flags, SubEntry->BufLimit);
+            if (SubscribeResult != CFE_SUCCESS)
+            {
+                (void)CFE_EVS_SendEvent(TO_LAB_SUBSCRIBE_ERR_EID,
+                                        CFE_EVS_EventType_ERROR,
+                                        "L%d TO Can't subscribe to stream 0x%x status %i",
+                                        __LINE__,
+                                        (unsigned int)CFE_SB_MsgIdToValue(SubEntry->Stream),
+                                        (int)SubscribeResult);
+            }
+            else
+            {
+                TO_LAB_Global.ActiveSubs[NumberOfSubscriptions] = SubEntry->Stream;
+                ++NumberOfSubscriptions;
+            }
+
+            /* A valid TO Subscriptions table entry followed an invalid entry */
+            if (PrevEntryInvalid)
+            {
+                CFE_ES_WriteToSysLog("Entry with stream ID 0x%04X was preceded by %d invalid entries",
+                                     (unsigned int)CFE_SB_MsgIdToValue(SubEntry->Stream),
+                                     NumInvalidEntries);
+
+                PrevEntryInvalid  = false;
+                NumInvalidEntries = 0;
+            }
+        }
+        else
+        {
+            PrevEntryInvalid = true;
+            NumInvalidEntries++;
+
+            CFE_EVS_SendEvent(TO_LAB_SUBSCRIBE_DBG_EID,
+                              CFE_EVS_EventType_DEBUG,
+                              "TO was unable to subscribe to stream 0x%04X at entry %d",
+                              (unsigned int)CFE_SB_MsgIdToValue(SubEntry->Stream),
+                              TableIndex + 1);
+        }
+    }
+
+    /* Update interal count of active subscriptions */
+    TO_LAB_Global.ActiveSubCount = NumberOfSubscriptions;
+
+    (void)CFE_EVS_SendEvent(TO_LAB_SUBSCRIBE_INF_EID,
+                            CFE_EVS_EventType_INFORMATION,
+                            "L%d TO Lab subscribed to %u messages from the table",
+                            __LINE__,
+                            NumberOfSubscriptions);
+
+    return NumberOfSubscriptions;
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/*                                                                 */
+/* TO_LAB_ManageTables() -- Manage Subscription Table              */
+/*                                                                 */
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+void TO_LAB_ManageTables(void)
+{
+    CFE_Status_t Result;
+
+    /*
+    ** Must release loadable table pointers before allowing updates
+    */
+    CFE_TBL_ReleaseAddress(TO_LAB_Global.SubsTblHandle);
+    CFE_TBL_Manage(TO_LAB_Global.SubsTblHandle);
+
+    /*
+    ** Re-acquire the pointers and check for new table data
+    */
+    Result = CFE_TBL_GetAddress((void *)&TO_LAB_Global.SubsTblPtr, TO_LAB_Global.SubsTblHandle);
+
+    if (Result == CFE_TBL_INFO_UPDATED)
+    {
+        /* Update subscriptions */
+        TO_LAB_UpdateSubscriptionsFromTable();
+    }
+    else if (Result != CFE_SUCCESS)
+    {
+        CFE_EVS_SendEvent(TO_LAB_TBL_MANAGE_ERR_EID,
+                          CFE_EVS_EventType_ERROR,
+                          "L%d Error getting new table address, RC=0x%08X",
+                          __LINE__,
+                          (unsigned int)Result);
+    }
 }
 
 /************************/
